@@ -32,6 +32,19 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+!.env.example
+
+# secrets / credential scratch files (never commit)
+supbase.txt
+upstash.txt
+
+# large copyrighted brand video assets (not tracked in the repo)
+*.mp4
+
+# LaTeX build artifacts (keep .tex and .pdf)
+*.aux
+*.log
+*.out
 
 # vercel
 .vercel

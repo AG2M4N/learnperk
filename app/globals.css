@@ -1,26 +1,121 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
-
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --color-lp: #f5a623; /* LP coin / accent */
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+:root {
+  color-scheme: dark;
+}
+
+html,
+body {
+  height: 100%;
+  background: #07080b;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  /* On desktop the app is a centered phone-width frame; this backdrop lets the
+     device read as an intentional "phone on a desk" instead of a black void. */
+  background: radial-gradient(ellipse 90% 60% at 50% 0%, #1a2333 0%, #0b0e14 55%, #07080b 100%);
+  background-attachment: fixed;
+  font-family: var(--font-sans);
+  color: #fff;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* vertical snap feed */
+.snap-y-feed {
+  scroll-snap-type: y mandatory;
+}
+.snap-slide {
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+}
+
+@keyframes lp-rise {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.animate-rise { animation: lp-rise 0.32s cubic-bezier(0.22, 1, 0.36, 1) both; }
+
+@keyframes lp-pop {
+  0% { transform: scale(0.9); opacity: 0; }
+  60% { transform: scale(1.04); }
+  100% { transform: scale(1); opacity: 1; }
+}
+.animate-pop { animation: lp-pop 0.35s cubic-bezier(0.22, 1, 0.36, 1) both; }
+
+@keyframes lp-shimmer { 100% { transform: translateX(100%); } }
+.shimmer { position: relative; overflow: hidden; }
+.shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.08), transparent);
+  animation: lp-shimmer 1.4s infinite;
+}
+
+/* LP credited → floats up into the wallet badge (slow enough to follow) */
+@keyframes lp-credit {
+  0% {
+    opacity: 0;
+    transform: translateY(48px) scale(1.3);
+  }
+  18% {
+    opacity: 1;
+    transform: translateY(30px) scale(1.15);
+  }
+  62% {
+    opacity: 1;
+    transform: translateY(2px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-14px) scale(0.5);
+  }
+}
+.animate-credit {
+  animation: lp-credit 1.8s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* the wallet badge bumps as the LP arrives (delayed to match the float) */
+@keyframes lp-bump {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.2);
+  }
+}
+.animate-bump {
+  animation: lp-bump 0.6s ease 0.95s;
+}
+
+/* attention pulse for the "almost there" nudge */
+@keyframes lp-nudge {
+  0%,
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(245, 166, 35, 0);
+  }
+  50% {
+    transform: scale(1.04);
+    box-shadow: 0 0 16px 2px rgba(245, 166, 35, 0.45);
+  }
+}
+.animate-nudge {
+  animation: lp-nudge 1.1s ease-in-out infinite;
 }

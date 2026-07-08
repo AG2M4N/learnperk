@@ -1,0 +1,277 @@
+\documentclass[11pt]{article}
+
+% --- packages -------------------------------------------------------------
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}                 % correct < > _ in typewriter text
+\usepackage[margin=1in]{geometry}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{booktabs}
+\usepackage{parskip}
+\usepackage[colorlinks=true,urlcolor=blue,linkcolor=black]{hyperref}
+
+% clean sans-serif look for a technical document
+\renewcommand{\familydefault}{\sfdefault}
+
+% --- helpers --------------------------------------------------------------
+\definecolor{accent}{HTML}{1F4FD8}
+\newcommand{\field}[1]{\par\smallskip\noindent\textbf{\color{accent}#1}~}
+\setlist[itemize]{leftmargin=1.4em, itemsep=1pt, topsep=2pt}
+\setlength{\parskip}{4pt}
+
+% --- title ----------------------------------------------------------------
+\title{\vspace{-1.5em}\textbf{LearnPerk --- Architecture and Design Decisions}}
+\author{Akshat Gupta}
+\date{A watch-to-earn commuter rewards platform embedded in a transit app}
+
+\begin{document}
+\maketitle
+\vspace{-1em}
+
+% --- intro ----------------------------------------------------------------
+\section*{Overview}
+LearnPerk lets transit riders watch short videos during their commute, earn
+points, and redeem them with partner brands --- all embedded inside the host
+transit app. This document records the architecture bottom-up: each decision as
+\emph{decision, why, what I rejected, and the tradeoff}. Two rules run through
+all of them: \textbf{Redis for speed, PostgreSQL for truth} (split by ``can I
+afford to lose this?''), and \textbf{assume a hostile client} (the server owns
+anything with value).
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Layer} & \textbf{Choice} \\
+\midrule
+Framework (UI + API)      & Next.js 16 (App Router), React 19 \\
+Language                  & TypeScript \\
+Source of truth           & PostgreSQL (Supabase) \\
+Auth                      & Supabase Auth + host-app SSO handoff \\
+Hot state / cache / locks & Redis (Upstash) \\
+Video delivery            & YouTube embed + self-hosted signed URLs \\
+Styling                   & Tailwind CSS \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% --- 1 --------------------------------------------------------------------
+\section*{Decision 1 --- Full-stack framework: Next.js}
+\field{Context.} LearnPerk needs a mobile-web UI (the swipe feed) and a backend
+(crediting, redemption, sessions), built solo, with a demo-to-production path.
+
+\field{Decision.} Use Next.js (App Router) as one framework serving both the
+React UI and the backend API routes, in a single codebase and deploy.
+
+\field{Why.}
+\begin{itemize}
+  \item One language, one repo, one deploy --- no separate frontend app, backend service, or CORS layer to maintain solo.
+  \item API route handlers are request-scoped and hold no state, which quietly sets up horizontal scaling later.
+  \item A \texttt{server-only} data layer keeps DB keys and business logic off the client; the browser talks to it over plain REST.
+  \item SSR, file-based routing, and hot reload make a UI-heavy product fast to build.
+\end{itemize}
+
+\field{Rejected.}
+\begin{itemize}
+  \item React SPA + separate Express/Nest backend --- two deploys, CORS, duplicated types; too much overhead solo.
+  \item A backend-first framework (Django/Rails) + separate frontend --- heavier, and a poor fit for a React-native swipe feed.
+\end{itemize}
+
+\field{Tradeoff.} Frontend and backend are coupled in one framework, and Next's
+API routes are less full-featured than a dedicated backend. Acceptable because
+the client only talks to the backend over REST --- so the API can be split into
+its own service later without rewriting the client.
+
+% --- 2 --------------------------------------------------------------------
+\section*{Decision 2 --- Language: TypeScript}
+\field{Decision.} TypeScript end to end, with a shared types module across the
+client/server REST boundary.
+
+\field{Why.}
+\begin{itemize}
+  \item Shared types (\texttt{lib/types.ts}) keep client and server agreeing on request/response shapes.
+  \item Compile-time safety matters most in code that moves points --- balances are money, and a shape bug there is a real defect.
+  \item Types document the data model and make refactors safe in a logic-dense codebase.
+\end{itemize}
+
+\field{Rejected.} Plain JavaScript --- no compile-time safety, risky for
+financial logic.
+
+\field{Tradeoff.} A build step and some type ceremony, paid back the first time
+a wrong shape is caught before it can misprice a balance.
+
+% --- 3 --------------------------------------------------------------------
+\section*{Decision 3 --- Source of truth: PostgreSQL (Supabase)}
+\field{Decision.} A relational Postgres database holds all durable, money-like
+data, accessed through Supabase.
+
+\field{Why.}
+\begin{itemize}
+  \item ACID transactions for balance mutations --- deduct, write a ledger row, decrement stock, atomically.
+  \item Database-enforced invariants: \texttt{CHECK (lp\_balance >= 0)} and foreign keys mean the store refuses impossible states.
+  \item The data is relational (profiles, transactions, offers, videos) with real joins --- the wallet and redeemed-rewards views are joins.
+  \item Row-Level Security gives per-user isolation declaratively; \texttt{jsonb} and array columns cover semi-structured fields.
+  \item Supabase bundles Postgres + Auth + Storage, and an auth trigger auto-provisions a profile row.
+\end{itemize}
+
+\field{Rejected.}
+\begin{itemize}
+  \item Redis-only --- in-memory and eviction-prone, no joins; wrong place for a wallet.
+  \item NoSQL / DynamoDB --- would hand-roll transactions and lose ad-hoc queries to solve a scale problem I do not yet have.
+  \item MySQL --- workable, but I chose Postgres for richer types, RLS, and the Supabase bundle.
+\end{itemize}
+
+\field{Tradeoff.} A relational schema is more upfront rigidity --- which is
+exactly what financial data should have.
+
+% --- 4 --------------------------------------------------------------------
+\section*{Decision 4 --- Auth and the SSO handoff}
+\field{Decision.} Supabase Auth for identity; the host transit app hands off the
+rider's identity via a deterministic SSO mapping
+(\texttt{klantnummer -> gvb-<n>@gvb.demo}) behind a consent screen.
+
+\field{Why.}
+\begin{itemize}
+  \item The rider already authenticated with the transit app --- LearnPerk should not demand a second login.
+  \item Trust a \emph{signed identity} handoff, never the partner's credentials --- a clean security boundary.
+  \item Supabase Auth provides sessions, RLS integration, and the trigger that provisions the profile.
+\end{itemize}
+
+\field{Rejected.} A standalone email/password login (needless friction inside an
+embedded host app); passing raw partner credentials (boundary violation).
+
+\field{Tradeoff.} Today it is a deterministic demo mapping. Productionizing means
+a real signed JWT / OIDC exchange keyed per partner --- but because the boundary
+is already correct (identity in, no credentials), that swap is localized.
+
+% --- 5 --------------------------------------------------------------------
+\section*{Decision 5 --- Hot state, cache, and coordination: Redis (Upstash)}
+\field{Decision.} Upstash Redis holds the session-hot layer: the profile cache,
+the session lock, atomic offer-stock counters, feed/offers list caches, and
+pending-redemption holds.
+
+\field{Why.}
+\begin{itemize}
+  \item Sub-millisecond reads keep the hot path (heartbeats, watch reports) off Postgres.
+  \item TTL-native: caches and locks expire on their own, no cleanup job needed.
+  \item Atomic \texttt{DECR}/\texttt{INCR} give correct stock under concurrency.
+  \item A serverless REST client fits a serverless app tier --- no connection pool to manage.
+\end{itemize}
+
+\field{Rejected.}
+\begin{itemize}
+  \item Everything in Postgres --- every heartbeat and watch report would hammer the DB, with no natural TTL.
+  \item An in-memory app cache --- breaks the moment there is more than one instance; shared state must live outside the process.
+\end{itemize}
+
+\field{Tradeoff.} A second datastore and cache-invalidation complexity, bounded
+by one rule: Redis holds nothing I cannot afford to lose; Postgres holds truth.
+
+% --- 6 --------------------------------------------------------------------
+\section*{Decision 6 --- Session model: single active session}
+\field{Decision.} Enforce one active session per user with a Redis lock keyed to
+a per-tab device id, refreshed by a client heartbeat, plus an idle-sweep flush.
+
+\field{Why.}
+\begin{itemize}
+  \item Product/integrity requirement --- a rider should not earn on two devices at once.
+  \item The lock lives in Redis, not memory, so it works across app instances and devices.
+  \item The heartbeat detects a takeover and evicts the displaced device in real time.
+  \item The idle sweep (in-process plus an external cron endpoint) flushes abandoned sessions so points persist and locks free.
+\end{itemize}
+
+\field{Rejected.} Sticky/in-memory sessions (do not survive horizontal scale);
+DB-based locking (heavier, no TTL); no enforcement at all (abuse and inconsistent
+balances).
+
+\field{Tradeoff.} The heartbeat is chatty, and the in-process sweeper would run
+N times across N instances --- which is why the external cron endpoint exists.
+Both limits are known and addressed.
+
+% --- 7 --------------------------------------------------------------------
+\section*{Decision 7 --- Points crediting: server-authoritative + anti-abuse}
+\field{Decision.} The server decides all crediting; the client only reports
+progress. Includes a per-session cap, a completion threshold, and playback-rate
+detection so faster-than-normal playback does not advance credited time.
+
+\field{Why.}
+\begin{itemize}
+  \item Assume a hostile client --- points have value, so crediting cannot be trusted to the browser.
+  \item Monotonic progress plus a threshold prevents trivial gaming.
+  \item Anti-fast-forward closes the ``double-speed to farm points'' hole.
+  \item Crash-checkpoint rows make crediting durable even if a session ends mid-watch.
+\end{itemize}
+
+\field{Rejected.} Client-reported credit (trivially forged); credit only on 100\%
+completion (bad UX for long videos --- hence a threshold plus a minimum-watch
+rule).
+
+\field{Tradeoff.} More server round-trips from watch reports, kept bounded by a
+throttle.
+
+% --- 8 --------------------------------------------------------------------
+\section*{Decision 8 --- Redemption: two-phase + atomic stock}
+\field{Decision.} A two-phase hold/commit/refund flow for redemptions into
+partner storefronts, backed by atomic Redis stock counters.
+
+\field{Why.}
+\begin{itemize}
+  \item The partner or payment step can fail, and points must never be lost or double-spent.
+  \item Hold deducts up front; commit persists on success; refund restores on leave or failure.
+  \item A session-flush safety net refunds any dangling hold if the tab closes mid-checkout.
+  \item Stock is an atomic \texttt{DECR} with \texttt{INCR} rollback, so two people cannot both claim the last item.
+\end{itemize}
+
+\field{Rejected.} Single-step deduct-then-hope (loses points on partner failure);
+read-modify-write stock in app code (race condition and oversell).
+
+\field{Tradeoff.} More moving parts --- essentially a try-confirm-cancel saga ---
+which is necessary when money crosses an unreliable external step.
+
+% --- 9 --------------------------------------------------------------------
+\section*{Decision 9 --- Video delivery}
+\field{Decision.} Prefer YouTube-embedded videos; support self-hosted content via
+Supabase Storage behind short-lived signed URLs.
+
+\field{Why.}
+\begin{itemize}
+  \item YouTube offloads storage, encoding, and CDN entirely --- zero delivery cost and infrastructure.
+  \item Self-hosted (first-party/brand content) uses signed URLs so access is controlled and links expire.
+  \item The feed caches raw asset paths and signs on the way out, keeping metadata cacheable while signing per request.
+\end{itemize}
+
+\field{Rejected.} Self-hosting everything from day one (encoding, CDN, and egress
+cost before there is traffic to justify it); public unsigned URLs (no access
+control).
+
+\field{Tradeoff.} Dependence on a third party for most content, and re-signing
+overhead for self-hosted. At scale, self-hosted moves behind a CDN with
+edge-signed playback --- possibly a managed video platform.
+
+% --- 10 -------------------------------------------------------------------
+\section*{Decision 10 --- Deployment and scaling posture}
+\field{Decision.} A stateless app tier on managed services (Supabase, Upstash),
+designed to deploy to an EU region for Dutch/EU riders.
+
+\field{Why.}
+\begin{itemize}
+  \item A stateless tier scales horizontally with no sticky sessions --- all state (including the session lock) lives in Redis/Postgres.
+  \item Managed services minimize operations for a solo build.
+  \item An EU region plus an Amsterdam-edge CDN gives low latency and GDPR/AVG data residency; soft-delete fields support right-to-erasure.
+\end{itemize}
+
+\field{Rejected.} Self-managed infrastructure (operational burden); a single US
+region (latency and compliance problems for Dutch users).
+
+\field{Tradeoff.} Reliance on managed platforms --- the escape hatch is that
+every layer speaks a standard protocol (Postgres, Redis, REST), so migration
+stays possible.
+
+% --- closing --------------------------------------------------------------
+\section*{Closing: the through-lines}
+\begin{itemize}
+  \item \textbf{Redis for speed, Postgres for truth} --- decided per datum by ``can I afford to lose or corrupt this?''
+  \item \textbf{Assume a hostile client} --- server-authoritative crediting, anti-fast-forward, and two-phase redemption all follow from it.
+  \item \textbf{A stateless tier} --- the single choice that turns a demo into something that scales horizontally.
+\end{itemize}
+
+\end{document}
